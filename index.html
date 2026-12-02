@@ -2924,6 +2924,8 @@
         document.querySelectorAll('.playlist-tab').forEach(el=>el.classList.toggle('active',el.dataset.tab==='results'));
         state.playContext.type='results';
         state.playContext.playlistId=null;
+        /* reset 已把 searchResults 清空重建，旧下标属于上一批结果，留着会误导"下一首"定位 */
+        state.playContext.index=-1;
       }
       renderMiniSearchList();
       renderPlaylistList();
@@ -3390,6 +3392,16 @@
       }catch(_){}
     }
 
+    /* <audio> 当前挂的地址是不是"正在播的这首歌"的地址。
+       用途：切歌时新歌要先联网解析地址（每日推荐尤其慢），这期间旧歌还在放。
+       若旧歌恰好在解析窗口内自然放完，ended 会以为"当前歌播完了"而再切一首，
+       把刚点的那首顶掉 —— 表现为"点了 A，放出来 B"。 */
+    function audioBoundToCurrentTrack(){
+      const tr=state.currentTrack;
+      if(!tr||!tr.audioUrl)return false;
+      return dom.audio.getAttribute('src')===tr.audioUrl;
+    }
+
     async function playTrack(track,context){
       if(!track)return;
       const seq=++playSeq;
@@ -3495,53 +3507,92 @@
       renderPlaylistList();
     }
 
-    function getActiveList(){
-      const tp=state.playContext.type;
-      if(tp==='results'){
-        let list=getInterleavedSearchList();
-        if(!list.length && state.searchResults.length){
-          list=[...state.searchResults];
-        }
-        return list;
+    /* 按播放上下文类型取列表。getActiveList 与 playFromList 必须走同一套规则：
+       早先 getActiveList 有 searchResults 回退、playFromList 没有，
+       两者对同一个 type 可能给出不同长度甚至不同的曲目，导致"点了没反应"或播错歌。 */
+    function getListByType(type,plId){
+      if(type==='results' || !type){
+        const list=getInterleavedSearchList();
+        return list.length ? list : [...state.searchResults];
       }
-      if(tp==='favorites')return state.favorites;
-      if(tp==='daily')return state.dailyTracks;
-      if(tp==='playlist'){
-        const pl=state.playlists.find(p=>p.id===state.playContext.playlistId);
+      if(type==='favorites')return state.favorites;
+      /* 必须走 getDailyTracks()：跨天不刷新页面时它会重建当天列表，
+         直接读 state.dailyTracks 会拿到昨天那份，与列表渲染出来的行数不一致。 */
+      if(type==='daily')return getDailyTracks();
+      if(type==='playlist'){
+        const pl=state.playlists.find(p=>p.id===plId);
         return pl?pl.tracks:[];
       }
-      return getInterleavedSearchList();
+      const list=getInterleavedSearchList();
+      return list.length ? list : [...state.searchResults];
     }
 
+    function getActiveList(){
+      return getListByType(state.playContext.type,state.playContext.playlistId);
+    }
+
+    /* 列表渲染时按 uid 定位行对应的下标；定位失败返回 -1，由 playFromList 拒绝播放。 */
+    function indexOfUid(list,uid){
+      if(!uid)return -1;
+      return list.findIndex(x=>x.uid===uid);
+    }
+
+    /* 点某一行时定位要播哪一首。
+       先认对象：行就是用 list.forEach 生成的，第 i 行天然对应 list[i]，
+       拿 list[rowIndex] 和这一行的 track 比"是不是同一个对象"最准。
+       uid 会撞车（每日推荐解析后会把 uid 改写成 netease-<songid>，两行可能落到同一首），
+       所以 uid 只作退路；DOM 也可能比 state 旧，下标处对不上时再退回按 uid 查。 */
+    function resolveRowIndex(list,rowIndex,track){
+      if(!track)return -1;
+      if(list[rowIndex]===track)return rowIndex;
+      if(list[rowIndex] && list[rowIndex].uid===track.uid)return rowIndex;
+      return indexOfUid(list,track.uid);
+    }
+
+    /* 当前播放曲在列表里的真实下标。
+       列表会因"重新搜索 / 切换 tab / 云端覆盖 / 删歌"整体变化，state.playContext.index 因此会失真。
+       判断顺序：①记录的下标处是不是同一个 track 对象（最准）→ ②按 uid 找
+       → ③记录的下标仍落在范围内就用它。都定位不到返回 -1，
+       交给调用方决定从哪一端开始，绝不瞎猜一个下标。 */
+    function resolveCurrentIndex(list){
+      const cur=state.currentTrack;
+      const i=state.playContext.index;
+      const inRange=typeof i==='number' && i>=0 && i<list.length;
+      if(inRange && list[i]===cur)return i;
+      const byUid=indexOfUid(list,cur&&cur.uid);
+      if(byUid>=0)return byUid;
+      if(inRange)return i;
+      return -1;
+    }
+
+    /* index<0 表示"调用方没定位到目标曲"（列表刚被刷新、findIndex 落空），此时必须不播。
+       早先这里把 -1 当成"上一首"回绕到列表末尾，表现为"点第 1 首，放出来的是最后一首"。 */
     function playFromList(type,index,plId){
-      let list;
-      if(type==='results') list=getInterleavedSearchList();
-      else if(type==='favorites') list=state.favorites;
-      else if(type==='daily') list=state.dailyTracks;
-      else{
-        const pl=state.playlists.find(p=>p.id===plId);
-        list=pl?pl.tracks:[];
-      }
+      const list=getListByType(type,plId);
       if(!list.length){
         if(type!=='results')showToast(t('toastPlaylistEmpty'));
         return;
       }
-      if(index<0)index=list.length-1;
-      if(index>=list.length)index=0;
+      if(!Number.isInteger(index) || index<0 || index>=list.length)return;
       state.playContext={type,index,playlistId:plId||null};
       playTrack(list[index],state.playContext);
     }
 
-    function playNext(direction){
+    /* direction: 'next' | 'prev'
+       opts.auto=true 仅用于"一首自然放完后的自动续播"（ended 事件）。
+       只有自动续播才允许单曲循环把当前歌从头重播；用户点按钮 / 按快捷键 / 锁屏点下一首，
+       单曲循环下也应当真的切歌，否则表现为"按了下一首没反应"。 */
+    function playNext(direction,opts){
       const list=getActiveList(); if(!list.length)return;
-      let idx=state.playContext.index ?? -1;
-      if(idx<0||idx>=list.length)idx=0;
+      const auto=!!(opts&&opts.auto);
+      let idx=resolveCurrentIndex(list);
 
-      if(state.playMode==='single'){
+      if(state.playMode==='single' && auto && dom.audio.getAttribute('src')){
         dom.audio.currentTime=0;
         dom.audio.play().catch(()=>{});
         return;
       }
+
       if(state.playMode==='shuffle'){
         if(list.length===1){
           idx=0;
@@ -3550,6 +3601,10 @@
           do{ newIdx=Math.floor(Math.random()*list.length); }while(newIdx===idx);
           idx=newIdx;
         }
+      }else if(idx<0){
+        /* 还没播过任何歌 / 当前歌不在这个列表里：从列表起点开始。
+           早先把 -1 先归零再 +1，结果"第一次点下一首"直接跳过了第 1 首。 */
+        idx = direction==='prev' ? list.length-1 : 0;
       }else{
         idx = (idx + (direction==='prev'?-1:1) + list.length) % list.length;
       }
@@ -3562,14 +3617,26 @@
       else dom.audio.play().catch(e=>console.error(e));
     }
 
-    function toggleFavoriteCurrent(){
-      const tr=state.currentTrack; if(!tr)return;
-      const i=state.favorites.findIndex(x=>x.uid===tr.uid);
-      if(i>=0){state.favorites.splice(i,1);showToast(t('toastRemovedFavorite'));}
-      else{state.favorites.push(tr);showToast(t('toastAddedFavorite'));}
+    /* 收藏 / 取消收藏统一入口：主播放器和列表行按钮原先各写一份，两处都要维护播放下标，
+       很容易改了一处漏另一处。收藏列表被删掉一项会让后面的下标整体前移，
+       若正从收藏列表播放，必须同步 state.playContext.index，否则"下一首"会跳过一首。 */
+    function toggleFavorite(track){
+      if(!track)return;
+      const i=state.favorites.findIndex(x=>x.uid===track.uid);
+      if(i>=0){
+        state.favorites.splice(i,1);
+        showToast(t('toastRemovedFavorite'));
+        if(state.playContext.type==='favorites' && i<state.playContext.index)state.playContext.index-=1;
+      }else{
+        state.favorites.push(track);
+        showToast(t('toastAddedFavorite'));
+      }
       saveLibraryToStorage();
       updateMainFavButton();
       renderPlaylistList();
+    }
+    function toggleFavoriteCurrent(){
+      toggleFavorite(state.currentTrack);
     }
 
     function handleDownloadCurrent(){
@@ -3709,7 +3776,7 @@
     function renderMiniSearchList(){
       const wrap=dom.searchMiniList;
       wrap.innerHTML='';
-      const out=getInterleavedSearchList();
+      const out=getListByType('results');
       out.forEach((track,i)=>{
         const item=document.createElement('div');
         item.className='search-mini-item ripple-target';
@@ -3737,9 +3804,9 @@
         right.appendChild(badge);right.appendChild(src);
         item.appendChild(meta);item.appendChild(right);
         item.addEventListener('click',()=>{
-          const visible=getInterleavedSearchList();
-          const idx=visible.findIndex(x=>x.uid===track.uid);
-          playFromList('results',idx);
+          /* 与 getListByType('results') 用同一套取表规则，避免"点得到但定位不到" */
+          const visible=getListByType('results');
+          playFromList('results',resolveRowIndex(visible,i,track));
         });
         wrap.appendChild(item);
       });
@@ -3762,17 +3829,11 @@
       wrap.innerHTML='';
       const activeTab=document.querySelector('.playlist-tab.active')?.dataset.tab||'results';
       let list=[];
-      if(activeTab==='results'){
-        list=getInterleavedSearchList();
-        if(!list.length && state.searchResults.length){
-          list=[...state.searchResults];
-        }
-        dom.playlistSelectRow.style.display='none';
-      }else if(activeTab==='favorites'){
-        list=state.favorites;
-        dom.playlistSelectRow.style.display='none';
-      }else if(activeTab==='daily'){
-        list=getDailyTracks();
+      if(activeTab==='results' || activeTab==='favorites' || activeTab==='daily'){
+        /* 三个只读 tab 都走 getListByType，与点击时的定位规则保持同一份数据源。
+           早先这里 results 分支自己写了一份 interleaved + searchResults 回退，
+           playFromList 却没有回退，导致"看得到这一行、点了却定位不到"。 */
+        list=getListByType(activeTab);
         dom.playlistSelectRow.style.display='none';
       }else{
         dom.playlistSelectRow.style.display='flex';
@@ -3783,6 +3844,8 @@
         }
         const pl=state.playlists.find(p=>p.id===dom.playlistSelect.value)||state.playlists[0];
         dom.playlistSelect.value=pl.id;
+        /* 下拉框被自动纠正到别的歌单时，旧下标已经不属于这个列表 */
+        if(state.playContext.playlistId!==pl.id)state.playContext.index=-1;
         state.playContext.playlistId=pl.id;
         list=pl.tracks;
       }
@@ -3826,32 +3889,18 @@
 
         pBtn.addEventListener('click',ev=>{
           ev.stopPropagation();
-          if(activeTab==='results'){
-            const visible=getInterleavedSearchList();
-            const i=visible.findIndex(x=>x.uid===track.uid);
-            playFromList('results',i);
-          }else if(activeTab==='favorites'){
-            const i=state.favorites.findIndex(x=>x.uid===track.uid);
-            playFromList('favorites',i);
-          }else if(activeTab==='daily'){
-            const list=getDailyTracks();
-            const i=list.findIndex(x=>x.uid===track.uid);
-            playFromList('daily',i);
-          }else{
-            const plId=dom.playlistSelect.value;
-            const pl=state.playlists.find(p=>p.id===plId);
-            const i=pl?pl.tracks.findIndex(x=>x.uid===track.uid):-1;
-            playFromList('playlist',i,plId);
-          }
+          /* 统一走 getListByType + indexOfUid：渲染时看到的列表与点击时定位的列表必须是同一份，
+             否则列表刚被刷新（重新搜索 / 云端覆盖）就会定位落空或点到隔壁那首 */
+          const plId=dom.playlistSelect.value;
+          const type=activeTab==='results'?'results':
+                     activeTab==='favorites'?'favorites':
+                     activeTab==='daily'?'daily':'playlist';
+          const list=getListByType(type,plId);
+          playFromList(type,resolveRowIndex(list,idx,track),plId);
         });
         fBtn.addEventListener('click',ev=>{
           ev.stopPropagation();
-          const i=state.favorites.findIndex(x=>x.uid===track.uid);
-          if(i>=0){state.favorites.splice(i,1);showToast(t('toastRemovedFavorite'));}
-          else{state.favorites.push(track);showToast(t('toastAddedFavorite'));}
-          saveLibraryToStorage();
-          renderPlaylistList();
-          updateMainFavButton();
+          toggleFavorite(track);
         });
         removeBtn.addEventListener('click',ev=>{
           ev.stopPropagation();
@@ -4194,7 +4243,11 @@
       });
       dom.audio.addEventListener('ended',()=>{
         audioLevel = 0;
-        playNext('next');
+        /* 旧歌在被新歌顶替的解析窗口里放完时，audio 的 src 还指向旧歌：
+           此时不能续播，否则会把用户刚点的新歌顶掉。 */
+        if(!audioBoundToCurrentTrack())return;
+        /* auto:true —— 只有"自然放完"才允许单曲循环原地重播 */
+        playNext('next',{auto:true});
       });
 
       /* ===== Media Session：锁屏/通知栏播放控制（移动端） ===== */
@@ -4257,6 +4310,9 @@
             state.playContext.type='playlist';
             if(state.playlists.length&&!state.playContext.playlistId)state.playContext.playlistId=state.playlists[0].id;
           }
+          /* 换了列表，旧下标属于上一个列表，留着只会误导"下一首"定位；
+             当前播放曲是否落在新列表里由 resolveCurrentIndex 按 uid 重新判断。 */
+          state.playContext.index=-1;
           renderPlaylistList();
           /* 仅切换视图，不自动开播 */
         });
@@ -4273,6 +4329,8 @@
       dom.playlistModal.addEventListener('click',e=>{if(e.target===dom.playlistModal)closePlaylistModal();});
       dom.playlistSelect.addEventListener('change',()=>{
         state.playContext.playlistId=dom.playlistSelect.value;
+        /* 换歌单即换列表，旧下标属于上一个歌单，留着会误导"下一首"定位 */
+        state.playContext.index=-1;
         renderPlaylistList();
       });
       dom.addCurrentBtn.addEventListener('click',addCurrentToPlaylist);
