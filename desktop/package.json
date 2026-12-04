@@ -1,0 +1,63 @@
+{
+  "name": "lz-musics-desktop",
+  "version": "1.0.0",
+  "private": true,
+  "description": "音乐站 桌面端（Electron 外壳，加载 GitHub Pages 上的单文件应用）",
+  "main": "main.js",
+  "author": "fahaxikilz",
+  "license": "Apache-2.0",
+  "scripts": {
+    "start": "electron .",
+    "start:local": "electron . --local",
+    "icon": "python build/make-icon.py",
+    "dist": "electron-builder --win",
+    "dist:dir": "electron-builder --win --dir"
+  },
+  "devDependencies": {
+    "electron": "^45.6.1",
+    "electron-builder": "^26.18.0"
+  },
+  "build": {
+    "appId": "com.fahaxikilz.lzmusics",
+    "productName": "音乐站",
+    "directories": {
+      "output": "release",
+      "buildResources": "build"
+    },
+    "files": [
+      "main.js",
+      "preload.js",
+      "package.json",
+      "build/icon.ico"
+    ],
+    "extraResources": [
+      {
+        "from": "../index.html",
+        "to": "web/index.html"
+      },
+      {
+        "from": "../pikachu.gif",
+        "to": "web/pikachu.gif"
+      }
+    ],
+    "win": {
+      "target": [
+        "nsis",
+        "portable"
+      ],
+      "icon": "build/icon.ico",
+      "artifactName": "lz-musics-${version}-${arch}.${ext}"
+    },
+    "portable": {
+      "artifactName": "lz-musics-${version}-${arch}-portable.${ext}"
+    },
+    "nsis": {
+      "artifactName": "lz-musics-Setup-${version}-${arch}.${ext}",
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "shortcutName": "音乐站"
+    }
+  }
+}
